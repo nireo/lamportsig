@@ -1,55 +1,76 @@
 package lamportsig
 
 import (
-	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"errors"
+	"io"
 )
 
+// PublicKey is a 512-element array containing 256 pairs of SHA-256 hashes for each
+// random number in the private key
 type PublicKey = [512][32]byte
+
+// PrivateKey is a 512-element array containing 256 pairs of random 32-byte numbers
 type PrivateKey = [512][32]byte
 
+// Keypair holds the private and public keys along with a flag indicating if it has been used
 type Keypair struct {
 	privNumbers PrivateKey
 	pubHashes   PublicKey
 	used        bool
 }
 
+// Signature holds the 256 values that make up a Lamport signature
 type Signature struct {
 	values [256][32]byte
 }
 
-var ErrPrivateKeyUsedAgain = errors.New("keypair used again")
+var (
+	ErrPrivateKeyUsedAgain = errors.New("keypair used again")
+	ErrInvalidSignature    = errors.New("invalid signature")
+)
 
-func makeKeypair() (*Keypair, error) {
-	// the private key is a 256 pairs of 32 byte numbers here i, i+1 for even i is a pair
-	pk := new(Keypair)
+// GenerateKeypair creates a new Lamport Signature keypair
+func GenerateKeypair() (*Keypair, error) {
+	return generateKeypairWithRand(rand.Reader)
+}
+
+func generateKeypairWithRand(rng io.Reader) (*Keypair, error) {
+	kp := new(Keypair)
+
 	for i := range 512 {
-		_, err := rand.Read(pk.privNumbers[i][:])
-		if err != nil {
+		if _, err := io.ReadFull(rng, kp.privNumbers[i][:]); err != nil {
 			return nil, err
 		}
 	}
 
-	// public key is a list of hashes of each of the private key's number
-	for i, n := range pk.privNumbers {
-		pk.pubHashes[i] = sha256.Sum256(n[:])
+	for i := range 512 {
+		kp.pubHashes[i] = sha256.Sum256(kp.privNumbers[i][:])
 	}
-
-	return pk, nil
+	return kp, nil
 }
 
-func (kp *Keypair) signMessage(message string) (*Signature, error) {
-	// first we need to hash the message
-	msgHash := sha256.Sum256([]byte(message))
+// Sign creates a signature for the given message
+// the keypair cannot be used again after signing
+func (kp *Keypair) Sign(message []byte) (*Signature, error) {
+	if kp.used {
+		return nil, ErrPrivateKeyUsedAgain
+	}
+	kp.used = true
+	defer kp.erasePrivateKey()
+
+	msgHash := sha256.Sum256(message)
 	sig := new(Signature)
+
 	sigIdx := 0
 	privIdx := 0
+
 	for _, b := range msgHash {
-		for i := range 8 {
-			// TODO: destroy the values
-			copy(sig.values[sigIdx][:], kp.privNumbers[privIdx+int((b>>i)&1)][:])
+		for bitPos := range 8 {
+			bit := (b >> bitPos) & 1 // pair index
+			copy(sig.values[sigIdx][:], kp.privNumbers[privIdx+int(bit)][:])
 			sigIdx++
 			privIdx += 2
 		}
@@ -58,25 +79,57 @@ func (kp *Keypair) signMessage(message string) (*Signature, error) {
 	return sig, nil
 }
 
-func verifyMessage(signature *Signature, publicKey PublicKey, message string) bool {
-	msgHash := sha256.Sum256([]byte(message))
-	var hashes [256][32]byte
+// SignString is a convenience method for signing strings
+func (kp *Keypair) SignString(message string) (*Signature, error) {
+	return kp.Sign([]byte(message))
+}
+
+// Verify checks if a signature is valid for the given message and public key
+func Verify(signature *Signature, publicKey PublicKey, message []byte) bool {
+	msgHash := sha256.Sum256(message)
+
+	sigIdx := 0
 	pubIdx := 0
-	hashIdx := 0
+
+	// for each bit in the hash we need to verify that the signature value matches the expected public key value
 	for _, b := range msgHash {
-		for i := range 8 {
-			copy(hashes[hashIdx][:], publicKey[pubIdx+int((b>>i)&1)][:])
-			hashIdx++
+		for bitPos := range 8 {
+			bit := (b >> bitPos) & 1 // 0 or 1 this is the pair index
+			expectedHash := publicKey[pubIdx+int(bit)]
+
+			sigHash := sha256.Sum256(signature.values[sigIdx][:])
+			if subtle.ConstantTimeCompare(sigHash[:], expectedHash[:]) != 1 {
+				return false
+			}
+
+			sigIdx++
 			pubIdx += 2
 		}
 	}
 
-	for i, sigNum := range signature.values {
-		sigHash := sha256.Sum256(sigNum[:])
-		if !bytes.Equal(sigHash[:], hashes[i][:]) {
-			return false
+	return true
+}
+
+// VerifyString is a convenience method for verifying string messages
+func VerifyString(signature *Signature, publicKey PublicKey, message string) bool {
+	return Verify(signature, publicKey, []byte(message))
+}
+
+// erasePrivateKey zeroes out the private key as it should only be used once
+func (kp *Keypair) erasePrivateKey() {
+	for i := range kp.privNumbers {
+		for j := range kp.privNumbers[i] {
+			kp.privNumbers[i][j] = 0
 		}
 	}
+}
 
-	return true
+// PublicKey returns a copy of the public key
+func (kp *Keypair) PublicKey() PublicKey {
+	return kp.pubHashes
+}
+
+// IsUsed returns whether this keypair has already been used to sign
+func (kp *Keypair) IsUsed() bool {
+	return kp.used
 }
